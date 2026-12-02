@@ -13,6 +13,7 @@ import {
 	isHkbuWebModel,
 	parseWebSseDataLine,
 	planWebTurn,
+	repairToolCallJson,
 	uploadFileToHkbuWeb,
 	WebContentStreamParser,
 	type PiToolDef,
@@ -266,6 +267,54 @@ test("WebContentStreamParser handles fallback <tool_call>, malformed JSON degrad
 			.join("")
 			.includes("<pi_tool_call>"),
 	);
+});
+
+test("WebContentStreamParser and repairToolCallJson recover missing/extra trailing braces, trailing commas, and unescaped newlines", () => {
+	const parser = new WebContentStreamParser({
+		enableToolEmulation: true,
+		knownToolNames: new Set(["write", "read", "bash"]),
+	});
+
+	// Exact failure pattern observed in agent f4186cba: large write call missing final closing `}`
+	const missingBracePayload =
+		'<pi_tool_call>\n{"name":"write","arguments":{"path":"grade-reports/26248905/build_report.py","content":"from pathlib import Path\\nprint(f\'{1+1}\')\\n"}\n</pi_tool_call>';
+	const extraBracePayload =
+		'<pi_tool_call>{"name":"read","arguments":{"path":"README.md",},}}</pi_tool_call>';
+	const rawNewlinePayload =
+		'<pi_tool_call>{"name":"write","arguments":{"path":"a.py","content":"x = 1\ny = 2"}}</pi_tool_call>';
+	const truncatedInString =
+		'<pi_tool_call>{"name":"write","arguments":{"path":"a.py","content":"unterminated</pi_tool_call>';
+
+	const segs = [
+		...parser.push(missingBracePayload),
+		...parser.push(extraBracePayload),
+		...parser.push(rawNewlinePayload),
+		...parser.push(truncatedInString),
+		...parser.flush(),
+	];
+	const calls = segs.filter((s) => s.type === "tool_call");
+	assert.equal(calls.length, 3);
+	if (calls[0].type === "tool_call") {
+		assert.equal(calls[0].name, "write");
+		assert.equal(calls[0].arguments.path, "grade-reports/26248905/build_report.py");
+		assert.equal(calls[0].arguments.content, "from pathlib import Path\nprint(f'{1+1}')\n");
+	}
+	if (calls[1].type === "tool_call") {
+		assert.equal(calls[1].name, "read");
+		assert.deepEqual(calls[1].arguments, { path: "README.md" });
+	}
+	if (calls[2].type === "tool_call") {
+		assert.equal(calls[2].name, "write");
+		assert.equal(calls[2].arguments.content, "x = 1\ny = 2");
+	}
+
+	// Truncated string literal must stay unparsed (not executed)
+	const degraded = segs
+		.filter((s) => s.type === "text")
+		.map((s) => s.delta)
+		.join("");
+	assert.ok(degraded.includes("unterminated"));
+	assert.equal(repairToolCallJson('{"name":"write","arguments":{"content":"cut off'), '{"name":"write","arguments":{"content":"cut off');
 });
 
 test("extractTranscriptParts reads Pi 1.5 system sections, toolsAdded, toolsRemoved, and chat messages", () => {

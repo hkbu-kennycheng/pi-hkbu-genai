@@ -129,6 +129,7 @@ export function formatToolsForWebInstructions(tools: PiToolDef[] | undefined): s
 		`- Inside <${HKBU_WEB_TOOL_TAG}>...</${HKBU_WEB_TOOL_TAG}> output ONLY a single valid JSON object with keys "name" (string) and "arguments" (object).`,
 		"- The local Pi host will parse your final message, execute the tool(s) locally, and return the real output in the next turn inside <pi_tool_result>...</pi_tool_result>.",
 		"- Do not wrap tool calls in markdown code fences and do not fabricate tool outputs.",
+		"- Call read directly on image files instead of wrapping image reads inside codemode.",
 		"- If no tool is needed, answer directly in plain text without tool tags.",
 		"",
 		"Available local tools:",
@@ -689,6 +690,112 @@ function longestTagPrefix(text: string, tags: string[]): number {
 	return best;
 }
 
+/**
+ * Repair minor structural JSON mistakes commonly made by LLMs inside `<pi_tool_call>` blocks
+ * (missing or extra trailing `}` / `]`, trailing commas outside strings, or unescaped newlines/tabs
+ * inside JSON string literals) while preserving braces inside string payloads and refusing
+ * to complete truncated string literals.
+ */
+export function repairToolCallJson(raw: string): string {
+	let out = "";
+	const stack: string[] = [];
+	let inString = false;
+	let escaped = false;
+	let rootStarted = false;
+	let rootEnded = false;
+
+	for (let i = 0; i < raw.length; i++) {
+		const ch = raw[i];
+		if (!rootStarted) {
+			if (ch !== "{") continue;
+			rootStarted = true;
+		}
+		if (rootEnded) break;
+
+		if (inString) {
+			if (escaped) {
+				escaped = false;
+				out += ch;
+				continue;
+			}
+			if (ch === "\\") {
+				escaped = true;
+				out += ch;
+				continue;
+			}
+			if (ch === '"') {
+				inString = false;
+				out += ch;
+				continue;
+			}
+			if (ch === "\n") {
+				out += "\\n";
+				continue;
+			}
+			if (ch === "\r") {
+				out += "\\r";
+				continue;
+			}
+			if (ch === "\t") {
+				out += "\\t";
+				continue;
+			}
+			out += ch;
+			continue;
+		}
+
+		if (ch === '"') {
+			inString = true;
+			out += ch;
+			continue;
+		}
+		if (ch === "{" || ch === "[") {
+			stack.push(ch);
+			out += ch;
+			continue;
+		}
+		if (ch === "}" || ch === "]") {
+			out = out.replace(/,\s*$/, "");
+			const expected = ch === "}" ? "{" : "[";
+			if (stack.length > 0 && stack[stack.length - 1] === expected) {
+				stack.pop();
+				out += ch;
+				if (stack.length === 0) {
+					rootEnded = true;
+				}
+			}
+			continue;
+		}
+		out += ch;
+	}
+
+	if (!rootStarted || inString) {
+		return raw;
+	}
+	if (stack.length > 0 && stack.length <= 4) {
+		out = out.replace(/,\s*$/, "");
+		while (stack.length > 0) {
+			const open = stack.pop();
+			out += open === "{" ? "}" : "]";
+		}
+	}
+	return out;
+}
+
+function parseJsonObjectSafe(raw: string): Record<string, unknown> | null {
+	for (const text of [raw, repairToolCallJson(raw)]) {
+		try {
+			const parsed = JSON.parse(text);
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				return parsed as Record<string, unknown>;
+			}
+		} catch {
+			// Continue to repaired candidate
+		}
+	}
+	return null;
+}
+
 function tryParseToolCallJson(
 	rawInner: string,
 	knownToolNames: Set<string> | undefined,
@@ -700,13 +807,8 @@ function tryParseToolCallJson(
 		candidate = candidate.replace(/^```[a-zA-Z0-9_-]*\s*/, "").replace(/\s*```$/, "").trim();
 	}
 	if (!candidate.startsWith("{")) return null;
-	let parsed: any;
-	try {
-		parsed = JSON.parse(candidate);
-	} catch {
-		return null;
-	}
-	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+	const parsed = parseJsonObjectSafe(candidate);
+	if (!parsed) return null;
 	const name = typeof parsed.name === "string" ? parsed.name.trim() : "";
 	if (!name) return null;
 	if (strictKnownName && knownToolNames && knownToolNames.size > 0 && !knownToolNames.has(name)) {
@@ -715,16 +817,9 @@ function tryParseToolCallJson(
 	let args: Record<string, unknown> = {};
 	if (parsed.arguments !== undefined) {
 		if (typeof parsed.arguments === "string") {
-			try {
-				const parsedArgs = JSON.parse(parsed.arguments);
-				if (parsedArgs && typeof parsedArgs === "object" && !Array.isArray(parsedArgs)) {
-					args = parsedArgs as Record<string, unknown>;
-				} else {
-					return null;
-				}
-			} catch {
-				return null;
-			}
+			const parsedArgs = parseJsonObjectSafe(parsed.arguments.trim());
+			if (!parsedArgs) return null;
+			args = parsedArgs;
 		} else if (parsed.arguments && typeof parsed.arguments === "object" && !Array.isArray(parsed.arguments)) {
 			args = parsed.arguments as Record<string, unknown>;
 		} else {

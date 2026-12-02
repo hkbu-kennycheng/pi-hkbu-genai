@@ -378,81 +378,313 @@ function createHkbuWebStreamSimple(webSession: WebSessionState) {
 				let forceFreshSession = false;
 
 				for (let attempt = 0; attempt <= MAX_TRANSIENT_STREAM_RETRIES; attempt++) {
-					if (forceFreshSession) {
-						webSession.conversationUuid = null;
-						webSession.modelId = null;
-						webSession.syncedMessageCount = 0;
-						webSession.syncedPrefixFingerprint = null;
-						forceFreshSession = false;
-					}
+					let started = false;
+					try {
+						if (forceFreshSession) {
+							webSession.conversationUuid = null;
+							webSession.modelId = null;
+							webSession.syncedMessageCount = 0;
+							webSession.syncedPrefixFingerprint = null;
+							forceFreshSession = false;
+						}
 
-					const plan = planWebTurn(
-						webSession,
-						model.id,
-						chatMessages,
-						systemPrompt,
-						tools,
-					);
-					const uploadIds =
-						plan.images.length > 0
-							? await Promise.all(
-									plan.images.map((img) =>
-										uploadFileToHkbuWeb(img, token, {
-											fetch: baseFetch,
-											signal: options?.signal,
-										}),
-									),
-								)
-							: [];
-					const body = buildWebRequestBody(plan, model.id, { useGoogle, stream: true, uploadIds });
-					if (process.env.HKBU_GENAI_WEB_DEBUG) {
-						process.stderr.write(
-							`[hkbu-genai-web debug] tools=${tools.length} reused=${plan.reusedSession} uploads=${uploadIds.length} instLen=${body.instructions?.length ?? 0} promptLen=${body.prompt.length}\n`,
+						const plan = planWebTurn(
+							webSession,
+							model.id,
+							chatMessages,
+							systemPrompt,
+							tools,
 						);
-					}
+						const uploadIds =
+							plan.images.length > 0
+								? await Promise.all(
+										plan.images.map((img) =>
+											uploadFileToHkbuWeb(img, token, {
+												fetch: baseFetch,
+												signal: options?.signal,
+											}),
+										),
+									)
+								: [];
+						const body = buildWebRequestBody(plan, model.id, { useGoogle, stream: true, uploadIds });
+						if (process.env.HKBU_GENAI_WEB_DEBUG) {
+							process.stderr.write(
+								`[hkbu-genai-web debug] tools=${tools.length} reused=${plan.reusedSession} uploads=${uploadIds.length} instLen=${body.instructions?.length ?? 0} promptLen=${body.prompt.length}\n`,
+							);
+						}
 
-					const doFetch = async () =>
-						baseFetch(HKBU_WEB_COMPLETIONS_URL, {
-							method: "POST",
-							headers: {
-								Accept: "text/event-stream, application/json",
-								Authorization: `Bearer ${token}`,
-								"Content-Type": "application/json",
-								"idempotency-key": randomUUID(),
+						const doFetch = async () =>
+							baseFetch(HKBU_WEB_COMPLETIONS_URL, {
+								method: "POST",
+								headers: {
+									Accept: "text/event-stream, application/json",
+									Authorization: `Bearer ${token}`,
+									"Content-Type": "application/json",
+									"idempotency-key": randomUUID(),
+								},
+								body: JSON.stringify(body),
+								signal: options?.signal,
+							});
+
+						let res = await doFetch();
+
+						// Handle 404 Conversation not found on reused session by rotating cleanly once
+						if (res.status === 404 && plan.reusedSession && attempt < MAX_TRANSIENT_STREAM_RETRIES) {
+							const errBody = await res.text().catch(() => "");
+							if (/conversation not found/i.test(errBody)) {
+								forceFreshSession = true;
+								continue;
+							}
+							emittedError = true;
+							outStream.push(makeAbortErrorEvent(model, `API error (404): ${errBody}`, false));
+							return;
+						}
+
+						// Handle HTTP 429 once using Retry-After / retryAfterSeconds
+						if (res.status === 429 && !options?.signal?.aborted) {
+							const bodyText = await res.clone().text().catch(() => "");
+							const details = parseRateLimitErrorDetails(bodyText, res.headers.get("retry-after"));
+							const waitMs = computeHkbu429RetryDelayMs(details, 1, MAX_429_RETRY_WAIT_MS);
+							if (waitMs !== null) {
+								await sleepWithAbort(waitMs, options?.signal);
+								res = await doFetch();
+							}
+						}
+
+						if (!res.ok) {
+							const errBody = await res.text().catch(() => "");
+							const errMsg = `API error (${res.status}): ${errBody}`;
+							if (
+								attempt < MAX_TRANSIENT_STREAM_RETRIES &&
+								!options?.signal?.aborted &&
+								isTransientStreamError(errMsg)
+							) {
+								await sleepWithAbort(1_500 * (attempt + 1), options?.signal);
+								continue;
+							}
+							emittedError = true;
+							outStream.push(makeAbortErrorEvent(model, errMsg, false));
+							return;
+						}
+
+						const output: any = {
+							role: "assistant",
+							content: [],
+							api: model.api,
+							provider: model.provider,
+							model: model.id,
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 							},
-							body: JSON.stringify(body),
-							signal: options?.signal,
-						});
+							stopReason: "stop",
+							timestamp: Date.now(),
+						};
 
-					let res = await doFetch();
+						let activeBlockType: "text" | "thinking" | null = null;
+						let activeBlockIndex = -1;
+						let hasToolCalls = false;
+						let sawFinish = false;
+						let finishReason: string | null = null;
+						let returnedConversationUuid: string | undefined;
 
-					// Handle 404 Conversation not found on reused session by rotating cleanly once
-					if (res.status === 404 && plan.reusedSession && attempt < MAX_TRANSIENT_STREAM_RETRIES) {
-						const errBody = await res.text().catch(() => "");
-						if (/conversation not found/i.test(errBody)) {
-							forceFreshSession = true;
-							continue;
+						const ensureStarted = () => {
+							if (!started) {
+								started = true;
+								outStream.push({ type: "start", partial: output });
+							}
+						};
+
+						const closeActiveBlock = () => {
+							if (activeBlockType === "text" && activeBlockIndex >= 0) {
+								const blk = output.content[activeBlockIndex];
+								outStream.push({
+									type: "text_end",
+									contentIndex: activeBlockIndex,
+									content: blk?.text ?? "",
+									partial: output,
+								});
+							} else if (activeBlockType === "thinking" && activeBlockIndex >= 0) {
+								const blk = output.content[activeBlockIndex];
+								outStream.push({
+									type: "thinking_end",
+									contentIndex: activeBlockIndex,
+									content: blk?.thinking ?? "",
+									partial: output,
+								});
+							}
+							activeBlockType = null;
+							activeBlockIndex = -1;
+						};
+
+						const emitSegments = (segments: StreamSegment[]) => {
+							for (const seg of segments) {
+								ensureStarted();
+								if (seg.type === "thinking") {
+									if (activeBlockType !== "thinking") {
+										closeActiveBlock();
+										activeBlockIndex = output.content.length;
+										output.content.push({ type: "thinking", thinking: "" });
+										activeBlockType = "thinking";
+										outStream.push({
+											type: "thinking_start",
+											contentIndex: activeBlockIndex,
+											partial: output,
+										});
+									}
+									output.content[activeBlockIndex].thinking += seg.delta;
+									outStream.push({
+										type: "thinking_delta",
+										contentIndex: activeBlockIndex,
+										delta: seg.delta,
+										partial: output,
+									});
+								} else if (seg.type === "text") {
+									if (activeBlockType !== "text") {
+										closeActiveBlock();
+										activeBlockIndex = output.content.length;
+										output.content.push({ type: "text", text: "" });
+										activeBlockType = "text";
+										outStream.push({
+											type: "text_start",
+											contentIndex: activeBlockIndex,
+											partial: output,
+										});
+									}
+									output.content[activeBlockIndex].text += seg.delta;
+									outStream.push({
+										type: "text_delta",
+										contentIndex: activeBlockIndex,
+										delta: seg.delta,
+										partial: output,
+									});
+								} else if (seg.type === "tool_call") {
+									closeActiveBlock();
+									hasToolCalls = true;
+									const idx = output.content.length;
+									const toolCall = {
+										type: "toolCall" as const,
+										id: seg.id,
+										name: seg.name,
+										arguments: seg.arguments,
+									};
+									output.content.push(toolCall);
+									outStream.push({ type: "toolcall_start", contentIndex: idx, partial: output });
+									outStream.push({
+										type: "toolcall_delta",
+										contentIndex: idx,
+										delta: JSON.stringify(seg.arguments),
+										partial: output,
+									});
+									outStream.push({ type: "toolcall_end", contentIndex: idx, toolCall, partial: output });
+								}
+							}
+						};
+
+						const parser = new WebContentStreamParser({ enableToolEmulation, knownToolNames });
+						const contentType = res.headers.get("content-type") ?? "";
+
+						const processEventLine = (line: string) => {
+							const parsed = parseWebSseDataLine(line);
+							if (parsed.kind === "ignore") return;
+							if (parsed.kind === "tool_status") {
+								if (parsed.conversationUuid) returnedConversationUuid = parsed.conversationUuid;
+								return;
+							}
+							if (parsed.kind === "done") {
+								sawFinish = true;
+								return;
+							}
+							if (parsed.kind === "duplicate") {
+								throw new Error("Duplicate idempotency-key response from HKBU GenAI web backend.");
+							}
+							if (parsed.conversationUuid) returnedConversationUuid = parsed.conversationUuid;
+							if (parsed.usage) {
+								output.usage.input = parsed.usage.promptTokens;
+								output.usage.output = parsed.usage.completionTokens;
+								output.usage.totalTokens = parsed.usage.totalTokens;
+							}
+							if (parsed.reasoningDelta) {
+								emitSegments([{ type: "thinking", delta: parsed.reasoningDelta }]);
+							}
+							if (parsed.contentDelta) {
+								emitSegments(parser.push(parsed.contentDelta));
+							}
+							if (parsed.finishReason) {
+								finishReason = parsed.finishReason;
+								sawFinish = true;
+							}
+						};
+
+						if (contentType.includes("application/json")) {
+							const rawJson = await res.text();
+							processEventLine(rawJson);
+							sawFinish = true;
+						} else if (res.body) {
+							const reader = res.body.getReader();
+							const decoder = new TextDecoder();
+							let lineBuf = "";
+							while (true) {
+								const { value, done } = await reader.read();
+								if (done) break;
+								lineBuf += decoder.decode(value, { stream: true });
+								let nlIdx: number;
+								while ((nlIdx = lineBuf.indexOf("\n")) !== -1) {
+									const line = lineBuf.slice(0, nlIdx);
+									lineBuf = lineBuf.slice(nlIdx + 1);
+									processEventLine(line);
+								}
+							}
+							lineBuf += decoder.decode();
+							if (lineBuf.trim()) {
+								processEventLine(lineBuf);
+							}
 						}
-						emittedError = true;
-						outStream.push(makeAbortErrorEvent(model, `API error (404): ${errBody}`, false));
+
+						emitSegments(parser.flush());
+						closeActiveBlock();
+
+						if (!started && !sawFinish) {
+							if (attempt < MAX_TRANSIENT_STREAM_RETRIES && !options?.signal?.aborted) {
+								await sleepWithAbort(1_500 * (attempt + 1), options?.signal);
+								continue;
+							}
+							emittedError = true;
+							outStream.push(
+								makeAbortErrorEvent(
+									model,
+									"Provider stream ended before completion.",
+									Boolean(options?.signal?.aborted),
+								),
+							);
+							return;
+						}
+
+						ensureStarted();
+						const finalReason: "stop" | "length" | "toolUse" = hasToolCalls
+							? "toolUse"
+							: finishReason === "length"
+								? "length"
+								: "stop";
+						output.stopReason = finalReason;
+
+						if (returnedConversationUuid) {
+							webSession.conversationUuid = returnedConversationUuid;
+							webSession.modelId = model.id;
+							webSession.syncedMessageCount = plan.nextSyncedMessageCount;
+							webSession.syncedPrefixFingerprint = plan.nextSyncedFingerprint;
+						}
+
+						outStream.push({ type: "done", reason: finalReason, message: output });
 						return;
-					}
-
-					// Handle HTTP 429 once using Retry-After / retryAfterSeconds
-					if (res.status === 429 && !options?.signal?.aborted) {
-						const bodyText = await res.clone().text().catch(() => "");
-						const details = parseRateLimitErrorDetails(bodyText, res.headers.get("retry-after"));
-						const waitMs = computeHkbu429RetryDelayMs(details, 1, MAX_429_RETRY_WAIT_MS);
-						if (waitMs !== null) {
-							await sleepWithAbort(waitMs, options?.signal);
-							res = await doFetch();
-						}
-					}
-
-					if (!res.ok) {
-						const errBody = await res.text().catch(() => "");
-						const errMsg = `API error (${res.status}): ${errBody}`;
+					} catch (attemptErr) {
+						const errMsg = attemptErr instanceof Error ? attemptErr.message : String(attemptErr);
 						if (
+							!started &&
 							attempt < MAX_TRANSIENT_STREAM_RETRIES &&
 							!options?.signal?.aborted &&
 							isTransientStreamError(errMsg)
@@ -460,226 +692,20 @@ function createHkbuWebStreamSimple(webSession: WebSessionState) {
 							await sleepWithAbort(1_500 * (attempt + 1), options?.signal);
 							continue;
 						}
-						emittedError = true;
-						outStream.push(makeAbortErrorEvent(model, errMsg, false));
+						if (!emittedError) {
+							emittedError = true;
+							outStream.push(
+								makeAbortErrorEvent(
+									model,
+									started && isTransientStreamError(errMsg)
+										? normalizeTransientStreamErrorMessage(errMsg)
+										: errMsg,
+									Boolean(options?.signal?.aborted),
+								),
+							);
+						}
 						return;
 					}
-
-					const output: any = {
-						role: "assistant",
-						content: [],
-						api: model.api,
-						provider: model.provider,
-						model: model.id,
-						usage: {
-							input: 0,
-							output: 0,
-							cacheRead: 0,
-							cacheWrite: 0,
-							totalTokens: 0,
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-						},
-						stopReason: "stop",
-						timestamp: Date.now(),
-					};
-
-					let started = false;
-					let activeBlockType: "text" | "thinking" | null = null;
-					let activeBlockIndex = -1;
-					let hasToolCalls = false;
-					let sawFinish = false;
-					let finishReason: string | null = null;
-					let returnedConversationUuid: string | undefined;
-
-					const ensureStarted = () => {
-						if (!started) {
-							started = true;
-							outStream.push({ type: "start", partial: output });
-						}
-					};
-
-					const closeActiveBlock = () => {
-						if (activeBlockType === "text" && activeBlockIndex >= 0) {
-							const blk = output.content[activeBlockIndex];
-							outStream.push({
-								type: "text_end",
-								contentIndex: activeBlockIndex,
-								content: blk?.text ?? "",
-								partial: output,
-							});
-						} else if (activeBlockType === "thinking" && activeBlockIndex >= 0) {
-							const blk = output.content[activeBlockIndex];
-							outStream.push({
-								type: "thinking_end",
-								contentIndex: activeBlockIndex,
-								content: blk?.thinking ?? "",
-								partial: output,
-							});
-						}
-						activeBlockType = null;
-						activeBlockIndex = -1;
-					};
-
-					const emitSegments = (segments: StreamSegment[]) => {
-						for (const seg of segments) {
-							ensureStarted();
-							if (seg.type === "thinking") {
-								if (activeBlockType !== "thinking") {
-									closeActiveBlock();
-									activeBlockIndex = output.content.length;
-									output.content.push({ type: "thinking", thinking: "" });
-									activeBlockType = "thinking";
-									outStream.push({
-										type: "thinking_start",
-										contentIndex: activeBlockIndex,
-										partial: output,
-									});
-								}
-								output.content[activeBlockIndex].thinking += seg.delta;
-								outStream.push({
-									type: "thinking_delta",
-									contentIndex: activeBlockIndex,
-									delta: seg.delta,
-									partial: output,
-								});
-							} else if (seg.type === "text") {
-								if (activeBlockType !== "text") {
-									closeActiveBlock();
-									activeBlockIndex = output.content.length;
-									output.content.push({ type: "text", text: "" });
-									activeBlockType = "text";
-									outStream.push({
-										type: "text_start",
-										contentIndex: activeBlockIndex,
-										partial: output,
-									});
-								}
-								output.content[activeBlockIndex].text += seg.delta;
-								outStream.push({
-									type: "text_delta",
-									contentIndex: activeBlockIndex,
-									delta: seg.delta,
-									partial: output,
-								});
-							} else if (seg.type === "tool_call") {
-								closeActiveBlock();
-								hasToolCalls = true;
-								const idx = output.content.length;
-								const toolCall = {
-									type: "toolCall" as const,
-									id: seg.id,
-									name: seg.name,
-									arguments: seg.arguments,
-								};
-								output.content.push(toolCall);
-								outStream.push({ type: "toolcall_start", contentIndex: idx, partial: output });
-								outStream.push({
-									type: "toolcall_delta",
-									contentIndex: idx,
-									delta: JSON.stringify(seg.arguments),
-									partial: output,
-								});
-								outStream.push({ type: "toolcall_end", contentIndex: idx, toolCall, partial: output });
-							}
-						}
-					};
-
-					const parser = new WebContentStreamParser({ enableToolEmulation, knownToolNames });
-					const contentType = res.headers.get("content-type") ?? "";
-
-					const processEventLine = (line: string) => {
-						const parsed = parseWebSseDataLine(line);
-						if (parsed.kind === "ignore") return;
-						if (parsed.kind === "tool_status") {
-							if (parsed.conversationUuid) returnedConversationUuid = parsed.conversationUuid;
-							return;
-						}
-						if (parsed.kind === "done") {
-							sawFinish = true;
-							return;
-						}
-						if (parsed.kind === "duplicate") {
-							throw new Error("Duplicate idempotency-key response from HKBU GenAI web backend.");
-						}
-						if (parsed.conversationUuid) returnedConversationUuid = parsed.conversationUuid;
-						if (parsed.usage) {
-							output.usage.input = parsed.usage.promptTokens;
-							output.usage.output = parsed.usage.completionTokens;
-							output.usage.totalTokens = parsed.usage.totalTokens;
-						}
-						if (parsed.reasoningDelta) {
-							emitSegments([{ type: "thinking", delta: parsed.reasoningDelta }]);
-						}
-						if (parsed.contentDelta) {
-							emitSegments(parser.push(parsed.contentDelta));
-						}
-						if (parsed.finishReason) {
-							finishReason = parsed.finishReason;
-							sawFinish = true;
-						}
-					};
-
-					if (contentType.includes("application/json")) {
-						const rawJson = await res.text();
-						processEventLine(rawJson);
-						sawFinish = true;
-					} else if (res.body) {
-						const reader = res.body.getReader();
-						const decoder = new TextDecoder();
-						let lineBuf = "";
-						while (true) {
-							const { value, done } = await reader.read();
-							if (done) break;
-							lineBuf += decoder.decode(value, { stream: true });
-							let nlIdx: number;
-							while ((nlIdx = lineBuf.indexOf("\n")) !== -1) {
-								const line = lineBuf.slice(0, nlIdx);
-								lineBuf = lineBuf.slice(nlIdx + 1);
-								processEventLine(line);
-							}
-						}
-						lineBuf += decoder.decode();
-						if (lineBuf.trim()) {
-							processEventLine(lineBuf);
-						}
-					}
-
-					emitSegments(parser.flush());
-					closeActiveBlock();
-
-					if (!started && !sawFinish) {
-						if (attempt < MAX_TRANSIENT_STREAM_RETRIES && !options?.signal?.aborted) {
-							await sleepWithAbort(1_500 * (attempt + 1), options?.signal);
-							continue;
-						}
-						emittedError = true;
-						outStream.push(
-							makeAbortErrorEvent(
-								model,
-								"Provider stream ended before completion.",
-								Boolean(options?.signal?.aborted),
-							),
-						);
-						return;
-					}
-
-					ensureStarted();
-					const finalReason: "stop" | "length" | "toolUse" = hasToolCalls
-						? "toolUse"
-						: finishReason === "length"
-							? "length"
-							: "stop";
-					output.stopReason = finalReason;
-
-					if (returnedConversationUuid) {
-						webSession.conversationUuid = returnedConversationUuid;
-						webSession.modelId = model.id;
-						webSession.syncedMessageCount = plan.nextSyncedMessageCount;
-						webSession.syncedPrefixFingerprint = plan.nextSyncedFingerprint;
-					}
-
-					outStream.push({ type: "done", reason: finalReason, message: output });
-					return;
 				}
 			} catch (err) {
 				if (!emittedError) {
